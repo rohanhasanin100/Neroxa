@@ -216,6 +216,22 @@ def main_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def admin_keyboard() -> ReplyKeyboardMarkup:
+    """Full admin control panel keyboard."""
+    return ReplyKeyboardMarkup(
+        [
+            ["➕ Add Code", "🗑 Delete Code"],
+            ["📋 Add Task", "❌ Delete Task"],
+            ["👥 Set Ref Bonus", "💱 Set Coin Rate"],
+            ["💳 Set Min Withdraw", "📡 Broadcast"],
+            ["📊 Stats", "📜 List Codes"],
+            ["📝 List Tasks", "🔙 User Panel"],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=False,
+    )
+
+
 def join_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Join Channel 1", url=CHANNEL_1_LINK)],
@@ -333,7 +349,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (ValueError, TypeError):
             pass
 
-    # ── Force-join check ──────────────────────────────────────
+    # ── Admin gets admin panel directly, no force-join needed ────
+    if user_id == ADMIN_ID:
+        await update.message.reply_text(
+            "👑 *Neroxa Taks — Admin Panel*\n\n"
+            "Welcome back, Admin!\n"
+            "Use the buttons below to manage the bot.",
+            parse_mode="Markdown",
+            reply_markup=admin_keyboard(),
+        )
+        return
+
+    # ── Force-join check for normal users ─────────────────────
     if not await check_membership(update, context):
         return
 
@@ -662,6 +689,351 @@ async def try_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE, code: s
 
 
 # ══════════════════════════════════════════════════════════════
+#  ADMIN PANEL BUTTON HANDLER
+# ══════════════════════════════════════════════════════════════
+
+ADMIN_STEPS = {}   # user_id -> {"step": str, "data": dict}
+
+
+async def handle_admin_button(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
+) -> bool:
+    """
+    Handle all admin panel button presses and multi-step input flows.
+    Returns True if message was consumed, False to fall through.
+    """
+    user_id = update.effective_user.id
+    state   = ADMIN_STEPS.get(user_id)
+
+    # ── Mid-flow input processing ────────────────────────────
+    if state:
+        step = state["step"]
+        data = state.get("data", {})
+
+        # --- ADD CODE flow: code → reward → limit ---
+        if step == "addcode_code":
+            ADMIN_STEPS[user_id] = {"step": "addcode_reward", "data": {"code": text.upper()}}
+            await update.message.reply_text(
+                f"✅ Code: `{text.upper()}`\n\nNow enter the *reward coins*:",
+                parse_mode="Markdown",
+            )
+            return True
+
+        if step == "addcode_reward":
+            try:
+                reward = float(text)
+            except ValueError:
+                await update.message.reply_text("❌ Enter a valid number for reward.")
+                return True
+            data["reward"] = reward
+            ADMIN_STEPS[user_id] = {"step": "addcode_limit", "data": data}
+            await update.message.reply_text(
+                f"✅ Reward: `{reward:.0f}` coins\n\nNow enter the *usage limit*:",
+                parse_mode="Markdown",
+            )
+            return True
+
+        if step == "addcode_limit":
+            try:
+                limit = int(text)
+            except ValueError:
+                await update.message.reply_text("❌ Enter a valid integer for limit.")
+                return True
+            code   = data["code"]
+            reward = data["reward"]
+            with get_db() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO codes (code, reward, usage_limit, used_count) VALUES (?, ?, ?, 0)",
+                    (code, reward, limit),
+                )
+                conn.commit()
+            ADMIN_STEPS.pop(user_id, None)
+            await update.message.reply_text(
+                f"✅ *Code Added!*\n\n"
+                f"Code   : `{code}`\n"
+                f"Reward : {reward:.0f} coins\n"
+                f"Limit  : {limit} uses",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            return True
+
+        # --- DELETE CODE flow ---
+        if step == "delcode":
+            code = text.upper()
+            with get_db() as conn:
+                conn.execute("DELETE FROM codes WHERE code = ?", (code,))
+                conn.commit()
+            ADMIN_STEPS.pop(user_id, None)
+            await update.message.reply_text(
+                f"🗑 Code `{code}` deleted.",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            return True
+
+        # --- ADD TASK flow: link → code ---
+        if step == "addtask_link":
+            link = text
+            if not link.startswith("http"):
+                link = "https://" + link
+            ADMIN_STEPS[user_id] = {"step": "addtask_code", "data": {"link": link}}
+            await update.message.reply_text(
+                f"✅ Link saved.\n\nNow enter the *task code* users must find:",
+                parse_mode="Markdown",
+            )
+            return True
+
+        if step == "addtask_code":
+            code = text.upper()
+            link = data["link"]
+            with get_db() as conn:
+                cur = conn.execute("INSERT INTO tasks (link, code) VALUES (?, ?)", (link, code))
+                task_id = cur.lastrowid
+                conn.commit()
+            ADMIN_STEPS.pop(user_id, None)
+            await update.message.reply_text(
+                f"✅ *Task #{task_id} Added!*\n\n"
+                f"Link : {link}\n"
+                f"Code : `{code}`",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            return True
+
+        # --- DELETE TASK flow ---
+        if step == "deltask":
+            try:
+                task_id = int(text)
+            except ValueError:
+                await update.message.reply_text("❌ Enter a valid task ID number.")
+                return True
+            with get_db() as conn:
+                conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+                conn.commit()
+            ADMIN_STEPS.pop(user_id, None)
+            await update.message.reply_text(
+                f"🗑 Task #{task_id} deleted.",
+                reply_markup=admin_keyboard(),
+            )
+            return True
+
+        # --- SET REF BONUS flow ---
+        if step == "setref":
+            try:
+                bonus = float(text)
+            except ValueError:
+                await update.message.reply_text("❌ Enter a valid number.")
+                return True
+            set_setting("ref_bonus", str(bonus))
+            ADMIN_STEPS.pop(user_id, None)
+            await update.message.reply_text(
+                f"✅ Referral bonus set to *{bonus:.0f} coins*",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            return True
+
+        # --- SET COIN RATE flow ---
+        if step == "setrate":
+            try:
+                rate = float(text)
+            except ValueError:
+                await update.message.reply_text("❌ Enter a valid decimal number (e.g. 0.01).")
+                return True
+            set_setting("coin_rate", str(rate))
+            ADMIN_STEPS.pop(user_id, None)
+            await update.message.reply_text(
+                f"✅ Coin rate set to *{rate}*\n(1 coin = ${rate})",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            return True
+
+        # --- SET MIN WITHDRAW flow ---
+        if step == "setmin":
+            try:
+                minimum = float(text)
+            except ValueError:
+                await update.message.reply_text("❌ Enter a valid number.")
+                return True
+            set_setting("min_withdraw", str(minimum))
+            ADMIN_STEPS.pop(user_id, None)
+            await update.message.reply_text(
+                f"✅ Min withdrawal set to *{minimum:.0f} coins*",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            return True
+
+        # --- BROADCAST flow ---
+        if step == "broadcast":
+            ADMIN_STEPS.pop(user_id, None)
+            with get_db() as conn:
+                rows = conn.execute("SELECT user_id FROM users").fetchall()
+            total  = len(rows)
+            sent   = 0
+            failed = 0
+            status = await update.message.reply_text(f"📡 Broadcasting to {total} users…")
+            for row in rows:
+                try:
+                    await context.bot.send_message(chat_id=row["user_id"], text=text)
+                    sent += 1
+                except Exception:
+                    failed += 1
+                await asyncio.sleep(0.05)
+            await status.edit_text(
+                f"📡 *Broadcast Complete*\n\n✅ Sent: {sent}\n❌ Failed: {failed}",
+                parse_mode="Markdown",
+            )
+            await update.message.reply_text("Back to admin panel:", reply_markup=admin_keyboard())
+            return True
+
+    # ── Top-level admin button presses ───────────────────────
+    if text == "➕ Add Code":
+        ADMIN_STEPS[user_id] = {"step": "addcode_code", "data": {}}
+        await update.message.reply_text(
+            "➕ *Add New Code*\n\nStep 1/3 — Enter the *code* (e.g. NEROXA50):",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "🗑 Delete Code":
+        ADMIN_STEPS[user_id] = {"step": "delcode", "data": {}}
+        await update.message.reply_text(
+            "🗑 *Delete Code*\n\nEnter the *code* to delete:",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "📋 Add Task":
+        ADMIN_STEPS[user_id] = {"step": "addtask_link", "data": {}}
+        await update.message.reply_text(
+            "📋 *Add New Task*\n\nStep 1/2 — Enter the *task link*:",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "❌ Delete Task":
+        ADMIN_STEPS[user_id] = {"step": "deltask", "data": {}}
+        # Show current tasks list first
+        with get_db() as conn:
+            tasks = conn.execute("SELECT id, code FROM tasks ORDER BY id").fetchall()
+        if tasks:
+            task_list = "\n".join(f"• #{t['id']} — `{t['code']}`" for t in tasks)
+        else:
+            task_list = "_No tasks yet_"
+        await update.message.reply_text(
+            f"❌ *Delete Task*\n\nCurrent Tasks:\n{task_list}\n\nEnter the *Task ID* to delete:",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "👥 Set Ref Bonus":
+        ADMIN_STEPS[user_id] = {"step": "setref", "data": {}}
+        current = get_setting("ref_bonus")
+        await update.message.reply_text(
+            f"👥 *Set Referral Bonus*\n\nCurrent: *{current} coins*\n\nEnter new bonus amount:",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "💱 Set Coin Rate":
+        ADMIN_STEPS[user_id] = {"step": "setrate", "data": {}}
+        current = get_setting("coin_rate")
+        await update.message.reply_text(
+            f"💱 *Set Coin Rate*\n\nCurrent: *{current}* (1 coin = ${current})\n\nEnter new rate (e.g. 0.01):",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "💳 Set Min Withdraw":
+        ADMIN_STEPS[user_id] = {"step": "setmin", "data": {}}
+        current = get_setting("min_withdraw")
+        await update.message.reply_text(
+            f"💳 *Set Minimum Withdrawal*\n\nCurrent: *{current} coins*\n\nEnter new minimum:",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "📡 Broadcast":
+        ADMIN_STEPS[user_id] = {"step": "broadcast", "data": {}}
+        with get_db() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        await update.message.reply_text(
+            f"📡 *Broadcast Message*\n\nWill send to *{count}* users.\n\nType your message now:",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if text == "📊 Stats":
+        with get_db() as conn:
+            total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            total_codes = conn.execute("SELECT COUNT(*) FROM codes").fetchone()[0]
+            total_tasks = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            pending_wd  = conn.execute(
+                "SELECT COUNT(*) FROM withdraw_requests WHERE status='pending'"
+            ).fetchone()[0]
+            total_coins = conn.execute(
+                "SELECT COALESCE(SUM(balance),0) FROM users"
+            ).fetchone()[0]
+        await update.message.reply_text(
+            "📊 *Bot Statistics*\n\n"
+            f"👤 Total Users         : {total_users}\n"
+            f"🪙 Total Coins Held    : {total_coins:.0f}\n"
+            f"🎟 Active Codes        : {total_codes}\n"
+            f"📋 Active Tasks        : {total_tasks}\n"
+            f"💳 Pending Withdrawals : {pending_wd}\n\n"
+            "⚙️ *Settings*\n"
+            f"Ref Bonus    : {get_setting('ref_bonus')} coins\n"
+            f"Coin Rate    : {get_setting('coin_rate')}\n"
+            f"Min Withdraw : {get_setting('min_withdraw')} coins",
+            parse_mode="Markdown",
+            reply_markup=admin_keyboard(),
+        )
+        return True
+
+    if text == "📜 List Codes":
+        with get_db() as conn:
+            codes = conn.execute("SELECT * FROM codes ORDER BY code").fetchall()
+        if not codes:
+            await update.message.reply_text("No codes found.", reply_markup=admin_keyboard())
+        else:
+            lines = ["📜 *Active Codes*\n"]
+            for c in codes:
+                lines.append(
+                    f"• `{c['code']}` — {c['reward']:.0f} coins "
+                    f"({c['used_count']}/{c['usage_limit']} used)"
+                )
+            await update.message.reply_text(
+                "\n".join(lines), parse_mode="Markdown", reply_markup=admin_keyboard()
+            )
+        return True
+
+    if text == "📝 List Tasks":
+        with get_db() as conn:
+            tasks = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+        if not tasks:
+            await update.message.reply_text("No tasks found.", reply_markup=admin_keyboard())
+        else:
+            lines = ["📝 *Active Tasks*\n"]
+            for t in tasks:
+                lines.append(f"• #{t['id']} — Code: `{t['code']}`\n  {t['link']}")
+            await update.message.reply_text(
+                "\n".join(lines), parse_mode="Markdown", reply_markup=admin_keyboard()
+            )
+        return True
+
+    if text == "🔙 User Panel":
+        await update.message.reply_text(
+            "Switched to user view.", reply_markup=main_keyboard()
+        )
+        return True
+
+    return False   # not an admin button — fall through
+
+
+# ══════════════════════════════════════════════════════════════
 #  MAIN TEXT ROUTER
 # ══════════════════════════════════════════════════════════════
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -671,6 +1043,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Always ensure user exists in DB
     ensure_user(user_id, tg_user.username or "", tg_user.first_name or "")
+
+    # ── ADMIN PANEL BUTTON ROUTING ────────────────────────────
+    if user_id == ADMIN_ID:
+        handled = await handle_admin_button(update, context, text)
+        if handled:
+            return
 
     # ── Button navigation ─────────────────────────────────────
     if text == "💼 Earn":
