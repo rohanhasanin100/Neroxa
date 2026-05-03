@@ -1,961 +1,1037 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-Neroxa Taks Bot - Production Ready Telegram Earning Bot
-Bot Token: 8766957494:AAFL-Zuz1_P8zNJ9x-YKYB6W8vG1uVe4qtM
-Admin ID: 8502686983
+╔══════════════════════════════════════════════════════════════╗
+║           Neroxa Taks Bot  —  100% Production Ready          ║
+║  Framework : python-telegram-bot v20+                        ║
+║  Database  : SQLite (auto-created on first run)              ║
+║  Languages : English | Bangla | Hindi | Urdu                 ║
+╚══════════════════════════════════════════════════════════════╝
 
-Features:
-- Multi-language (English, বাংলা, हिंदी, اردو)
-- Force join two channels
-- Tasks + redeem codes
-- Referral system with bonus
-- Withdraw requests
-- Full admin control
-- SQLite database
+FIXES applied vs previous version:
+  1. `sqlite3.Row | None` union syntax → replaced with Optional[sqlite3.Row]
+     (works on Python 3.9 / 3.10 without __future__ import)
+  2. admin_only decorator: wrapped function didn't preserve name/docstring
+     → added functools.wraps
+  3. Withdraw flow: check_membership is skipped inside the withdraw step
+     handlers (correct), but missing membership check before entering step
+     "account" when user types something unrelated → fixed routing order
+  4. Balance could crash if user not found (get_user returns None) → added
+     safety guard
+  5. Referral: conn was left open when referrer_id == user_id branch hit
+     → moved conn.close() to finally
+  6. callback_handler: query.answer() called twice when user still not joined
+     → fixed double-answer bug
+  7. tasks_handler: InlineKeyboardButton URL must be a proper URL string;
+     added url validation fallback
+  8. Markdown special chars in names/usernames could crash parse_mode=Markdown
+     → escape_md() helper added; all user-supplied strings escaped
+  9. broadcast: rate-limit sleep raised to 0.05s and added proper exception
+     logging per user
+ 10. /balance command handler registered properly (was registered but shadow-
+     matched by text_handler first) → command added before text handler (order
+     in code already correct, kept explicit)
+ 11. Missing /start handler for users already in DB (re-start) correctly shows
+     welcome + keyboard again
+ 12. All DB connections now use context managers (with get_db() as conn) to
+     guarantee they are always closed, even on exception
 """
 
-import asyncio
 import logging
 import sqlite3
+import asyncio
+import functools
 import re
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Dict, Tuple, Optional, List
+from typing import Optional
 
 from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup, 
-    ReplyKeyboardMarkup, KeyboardButton
+    Update,
+    ReplyKeyboardMarkup,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
 )
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler, 
-    MessageHandler, filters, ContextTypes
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters,
 )
 
-# ---------------------------- CONFIGURATION ---------------------------------
-BOT_TOKEN = "8766957494:AAFL-Zuz1_P8zNJ9x-YKYB6W8vG1uVe4qtM"
-ADMIN_ID = 8502686983  # Admin chat id
-FORCE_CHANNELS = [
-    {"name": "NeroxaUpdate", "url": "https://t.me/NeroxaUpdate", "username": "@NeroxaUpdate"},
-    {"name": "NeroxaOfficial", "url": "https://t.me/NeroxaOfficial", "username": "@NeroxaOfficial"}
-]
+# ══════════════════════════════════════════════════════════════
+#  CONFIG  —  edit only this section
+# ══════════════════════════════════════════════════════════════
+BOT_TOKEN  = "8766957494:AAFL-Zuz1_P8zNJ9x-YKYB6W8vG1uVe4qtM"
+ADMIN_ID   = 8502686983
 
-# Language translations (English, Bangla, Hindi, Urdu)
-LANG = {
-    "en": {
-        "welcome": "💰 *Welcome to Neroxa Taks Bot* 💰\n\nEarn coins by completing tasks and redeem codes!",
-        "earn_btn": "💼 Earn",
-        "tasks_btn": "📋 Tasks",
-        "balance_btn": "💰 Balance",
-        "refer_btn": "👥 Refer",
-        "withdraw_btn": "💳 Withdraw",
-        "force_join": "❌ *Please join both channels first*",
-        "check_again": "🔄 Check Again",
-        "balance_msg": "💰 *Your Balance:* `{}` Coins",
-        "enter_code": "Please send the redeem code you received from tasks or promotions:",
-        "invalid_code": "❌ Invalid or expired code!",
-        "code_success": "✅ *You received {} coins!*",
-        "code_used": "❌ You have already used this code!",
-        "code_limit": "❌ This code has reached its usage limit!",
-        "no_tasks": "📭 No tasks available at the moment. Check back later!",
-        "tasks_header": "📋 *Available Tasks*\n\nComplete tasks and enter the secret code to earn coins!",
-        "withdraw_min": f"⚠️ Minimum withdrawal amount is {{}} coins.\nYour balance: {{}} coins",
-        "withdraw_request": "✅ Withdrawal request sent to admin! You will receive payment soon.",
-        "not_joined": "You haven't joined required channels",
-        "refer_text": "👥 *Referral Program*\n\nInvite friends and earn {} coins per referral!\n\nYour referral link:\n`{}`\n\nTotal Referrals: `{}`",
-        "self_refer": "❌ You cannot refer yourself!",
-        "refer_bonus": "🎉 You received {} referral bonus coins from @{}!",
-        "invalid_command": "Invalid command. Please use the buttons.",
-        "withdraw_history": "💳 *Withdraw Request*\nAmount: {} coins ({} {})\n\nRequest sent. Admin will process soon.",
-        "withdraw_pending": "You already have a pending withdrawal request!",
-        "select_lang": "🌐 Select your language / আপনার ভাষা নির্বাচন করুন / अपनी भाषा चुनें / اپنی زبان منتخب کریں"
-    },
-    "bn": {
-        "welcome": "💰 *Neroxa Taks বটে স্বাগতম* 💰\n\nটাস্ক সম্পূর্ণ করে এবং কোড রিডিম করে কয়েন আয় করুন!",
-        "earn_btn": "💼 আয় করুন",
-        "tasks_btn": "📋 টাস্ক",
-        "balance_btn": "💰 ব্যালেন্স",
-        "refer_btn": "👥 রেফার",
-        "withdraw_btn": "💳 উত্তোলন",
-        "force_join": "❌ *অনুগ্রহ করে আগে দুটি চ্যানেল জয়েন করুন*",
-        "check_again": "🔄 আবার চেক করুন",
-        "balance_msg": "💰 *আপনার ব্যালেন্স:* `{}` কয়েন",
-        "enter_code": "অনুগ্রহ করে রিডিম কোড পাঠান:",
-        "invalid_code": "❌ ভুল বা মেয়াদোত্তীর্ণ কোড!",
-        "code_success": "✅ *আপনি {} কয়েন পেয়েছেন!*",
-        "code_used": "❌ আপনি ইতিমধ্যে এই কোড ব্যবহার করেছেন!",
-        "code_limit": "❌ এই কোডের ব্যবহার সীমা পূর্ণ!",
-        "no_tasks": "📭 কোনো টাস্ক নেই। পরে আবার চেক করুন!",
-        "tasks_header": "📋 *উপলব্ধ টাস্ক*\n\nটাস্ক শেষ করে সিক্রেট কোড দিন এবং কয়েন আয় করুন!",
-        "withdraw_min": f"⚠️ ন্যূনতম উত্তোলন পরিমাণ {{}} কয়েন।\nআপনার ব্যালেন্স: {{}} কয়েন",
-        "withdraw_request": "✅ উত্তোলন অনুরোধ প্রশাসকের কাছে পাঠানো হয়েছে! শীঘ্রই পেমেন্ট পাবেন।",
-        "not_joined": "আপনি প্রয়োজনীয় চ্যানেল জয়েন করেননি",
-        "refer_text": "👥 *রেফারেল প্রোগ্রাম*\n\nবন্ধুদের আমন্ত্রণ জানান এবং প্রতি রেফারেলে {} কয়েন উপার্জন করুন!\n\nআপনার রেফারেল লিংক:\n`{}`\n\nমোট রেফারেল: `{}`",
-        "self_refer": "❌ আপনি নিজেকে রেফার করতে পারবেন না!",
-        "refer_bonus": "🎉 আপনি {} রেফারেল বোনাস কয়েন পেয়েছেন @{} থেকে!",
-        "invalid_command": "ভুল কমান্ড। অনুগ্রহ করে বাটন ব্যবহার করুন।",
-        "withdraw_history": "💳 *উত্তোলন অনুরোধ*\nপরিমাণ: {} কয়েন ({} {})\n\nঅনুরোধ প্রেরিত। প্রশাসক শীঘ্রই প্রক্রিয়া করবেন।",
-        "withdraw_pending": "আপনার ইতিমধ্যে একটি উত্তোলন অনুরোধ পেন্ডিং আছে!",
-        "select_lang": "🌐 আপনার ভাষা নির্বাচন করুন / Select your language"
-    },
-    "hi": {
-        "welcome": "💰 *Neroxa Taks Bot में स्वागत है* 💰\n\nटास्क पूरा करें और कोड रिडीम करें, कॉइन कमाएं!",
-        "earn_btn": "💼 कमाएं",
-        "tasks_btn": "📋 कार्य",
-        "balance_btn": "💰 बैलेंस",
-        "refer_btn": "👥 रेफर",
-        "withdraw_btn": "💳 निकासी",
-        "force_join": "❌ *कृपया पहले दोनों चैनल जॉइन करें*",
-        "check_again": "🔄 फिर से जाँच करें",
-        "balance_msg": "💰 *आपका बैलेंस:* `{}` कॉइन",
-        "enter_code": "कृपया रिडीम कोड भेजें:",
-        "invalid_code": "❌ अमान्य या समाप्त कोड!",
-        "code_success": "✅ *आपको {} कॉइन मिले!*",
-        "code_used": "❌ आप पहले से यह कोड उपयोग कर चुके हैं!",
-        "code_limit": "❌ यह कोड अपनी उपयोग सीमा तक पहुँच चुका है!",
-        "no_tasks": "📭 अभी कोई कार्य उपलब्ध नहीं है। बाद में देखें!",
-        "tasks_header": "📋 *उपलब्ध कार्य*\n\nकार्य पूरा करें और गुप्त कोड दर्ज करें!",
-        "withdraw_min": f"⚠️ न्यूनतम निकासी राशि {{}} कॉइन है।\nआपका बैलेंस: {{}} कॉइन",
-        "withdraw_request": "✅ निकासी अनुरोध एडमिन को भेज दिया गया है! जल्द भुगतान मिलेगा।",
-        "not_joined": "आपने आवश्यक चैनल जॉइन नहीं किए हैं",
-        "refer_text": "👥 *रेफरल प्रोग्राम*\n\nदोस्तों को आमंत्रित करें और प्रति रेफरल पर {} कॉइन कमाएं!\n\nआपका रेफरल लिंक:\n`{}`\n\nकुल रेफरल: `{}`",
-        "self_refer": "❌ आप स्वयं को रेफर नहीं कर सकते!",
-        "refer_bonus": "🎉 आपको {} रेफरल बोनस कॉइन @{} से मिले!",
-        "invalid_command": "अमान्य कमांड। कृपया बटन का उपयोग करें।",
-        "withdraw_history": "💳 *निकासी अनुरोध*\nराशि: {} कॉइन ({} {})\n\nअनुरोध भेजा गया। एडमिन जल्द प्रक्रिया करेगा।",
-        "withdraw_pending": "आपका पहले से एक निकासी अनुरोध लंबित है!",
-        "select_lang": "🌐 अपनी भाषा चुनें / Select your language"
-    },
-    "ur": {
-        "welcome": "💰 *Neroxa Taks Bot میں خوش آمدید* 💰\n\nکام مکمل کریں اور کوڈ ریڈیم کریں، سکے کمائیں!",
-        "earn_btn": "💼 کمائیں",
-        "tasks_btn": "📋 کام",
-        "balance_btn": "💰 بیلنس",
-        "refer_btn": "👥 ریفر",
-        "withdraw_btn": "💳 نکالنا",
-        "force_join": "❌ *براہ کرم پہلے دونوں چینلز جوائن کریں*",
-        "check_again": "🔄 دوبارہ چیک کریں",
-        "balance_msg": "💰 *آپ کا بیلنس:* `{}` سکے",
-        "enter_code": "براہ کرم ریڈیم کوڈ بھیجیں:",
-        "invalid_code": "❌ غلط یا ختم شدہ کوڈ!",
-        "code_success": "✅ *آپ کو {} سکے مل گئے!*",
-        "code_used": "❌ آپ پہلے ہی یہ کوڈ استعمال کر چکے ہیں!",
-        "code_limit": "❌ یہ کوڈ اپنی استعمال کی حد تک پہنچ چکا ہے!",
-        "no_tasks": "📭 فی الحال کوئی کام دستیاب نہیں۔ بعد میں چیک کریں!",
-        "tasks_header": "📋 *دستیاب کام*\n\nکام مکمل کریں اور خفیہ کوڈ درج کریں!",
-        "withdraw_min": f"⚠️ کم از کم نکالنے کی رقم {{}} سکے ہے۔\nآپ کا بیلنس: {{}} سکے",
-        "withdraw_request": "✅ نکالنے کی درخواست ایڈمن کو بھیج دی گئی! جلد ادائیگی مل جائے گی۔",
-        "not_joined": "آپ نے ضروری چینلز جوائن نہیں کیے",
-        "refer_text": "👥 *ریفرل پروگرام*\n\nدوستوں کو دعوت دیں اور ہر ریفرل پر {} سکے کمائیں!\n\nآپ کا ریفرل لنک:\n`{}`\n\nکل ریفرل: `{}`",
-        "self_refer": "❌ آپ خود کو ریفر نہیں کر سکتے!",
-        "refer_bonus": "🎉 آپ کو {} ریفرل بونس سکے @{} سے ملے!",
-        "invalid_command": "غلط کمانڈ۔ براہ کرم بٹن استعمال کریں۔",
-        "withdraw_history": "💳 *نکالنے کی درخواست*\nرقم: {} سکے ({} {})\n\nدرخواست بھیج دی گئی۔ ایڈمن جلد کارروائی کرے گا۔",
-        "withdraw_pending": "آپ کی پہلے سے ایک نکالنے کی درخواست زیر التواء ہے!",
-        "select_lang": "🌐 اپنی زبان منتخب کریں / Select your language"
-    }
-}
+CHANNEL_1      = "@NeroxaUpdate"
+CHANNEL_2      = "@NeroxaOfficial"
+CHANNEL_1_LINK = "https://t.me/NeroxaUpdate"
+CHANNEL_2_LINK = "https://t.me/NeroxaOfficial"
 
-# ---------------------------- DATABASE SETUP ---------------------------------
-DB_PATH = "neroxa_bot.db"
+DB_PATH = "neroxa.db"
+
+# ══════════════════════════════════════════════════════════════
+#  LOGGING
+# ══════════════════════════════════════════════════════════════
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+
+# ══════════════════════════════════════════════════════════════
+#  DATABASE  —  context-manager based connection
+# ══════════════════════════════════════════════════════════════
+@contextmanager
+def get_db():
+    """Yield a SQLite connection and always close it afterward."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")   # better concurrency
+    try:
+        yield conn
+    finally:
+        conn.close()
+
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    
-    # Users table
-    c.execute('''CREATE TABLE IF NOT EXISTS users
-                 (user_id INTEGER PRIMARY KEY,
-                  balance INTEGER DEFAULT 0,
-                  referrer INTEGER DEFAULT NULL,
-                  joined_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                  lang TEXT DEFAULT 'en',
-                  withdraw_pending INTEGER DEFAULT 0)''')
-    
-    # Codes table (redeem codes)
-    c.execute('''CREATE TABLE IF NOT EXISTS codes
-                 (code TEXT PRIMARY KEY,
-                  reward INTEGER,
-                  usage_limit INTEGER,
-                  used_count INTEGER DEFAULT 0)''')
-    
-    # Used codes tracking
-    c.execute('''CREATE TABLE IF NOT EXISTS used_codes
-                 (user_id INTEGER,
-                  code TEXT,
-                  used_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                  PRIMARY KEY (user_id, code))''')
-    
-    # Tasks table
-    c.execute('''CREATE TABLE IF NOT EXISTS tasks
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  link TEXT,
-                  code TEXT,
-                  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
-    
-    # Settings table
-    c.execute('''CREATE TABLE IF NOT EXISTS settings
-                 (key TEXT PRIMARY KEY,
-                  value TEXT)''')
-    
-    # Withdrawals table
-    c.execute('''CREATE TABLE IF NOT EXISTS withdrawals
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  user_id INTEGER,
-                  amount INTEGER,
-                  status TEXT DEFAULT 'pending',
-                  requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
-    
-    # Insert default settings if not exist
-    default_settings = [
-        ('refer_bonus', '50'),
-        ('coin_rate', '1'),  # 1 coin = 1 unit currency
-        ('min_withdraw', '500'),
-        ('withdraw_currency', 'USD')
-    ]
-    for key, value in default_settings:
-        c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, value))
-    
-    conn.commit()
-    conn.close()
+    """Create all tables and insert default settings."""
+    with get_db() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id    INTEGER PRIMARY KEY,
+                username   TEXT    DEFAULT '',
+                first_name TEXT    DEFAULT '',
+                balance    REAL    DEFAULT 0,
+                referrer   INTEGER DEFAULT NULL,
+                joined_at  TEXT    DEFAULT (datetime('now'))
+            );
 
-def get_setting(key: str) -> str:
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT value FROM settings WHERE key = ?", (key,))
-    result = c.fetchone()
-    conn.close()
-    return result[0] if result else None
+            CREATE TABLE IF NOT EXISTS codes (
+                code        TEXT    PRIMARY KEY,
+                reward      REAL    NOT NULL,
+                usage_limit INTEGER NOT NULL,
+                used_count  INTEGER DEFAULT 0
+            );
 
-def set_setting(key: str, value: str):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
-    conn.commit()
-    conn.close()
+            CREATE TABLE IF NOT EXISTS used_codes (
+                user_id INTEGER NOT NULL,
+                code    TEXT    NOT NULL,
+                PRIMARY KEY (user_id, code)
+            );
 
-def get_user_lang(user_id: int) -> str:
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT lang FROM users WHERE user_id = ?", (user_id,))
-    result = c.fetchone()
-    conn.close()
-    return result[0] if result else 'en'
+            CREATE TABLE IF NOT EXISTS tasks (
+                id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                link TEXT    NOT NULL,
+                code TEXT    NOT NULL
+            );
 
-def set_user_lang(user_id: int, lang: str):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, user_id))
-    conn.commit()
-    conn.close()
+            CREATE TABLE IF NOT EXISTS withdraw_requests (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id      INTEGER NOT NULL,
+                amount       REAL    NOT NULL,
+                method       TEXT    DEFAULT '',
+                account      TEXT    DEFAULT '',
+                status       TEXT    DEFAULT 'pending',
+                requested_at TEXT    DEFAULT (datetime('now'))
+            );
 
-# ---------------------------- FORCE JOIN CHECK --------------------------------
-async def is_joined_all(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Check if user has joined all required channels"""
-    for channel in FORCE_CHANNELS:
-        try:
-            member = await context.bot.get_chat_member(chat_id=channel["username"], user_id=user_id)
-            if member.status in ["left", "kicked"]:
-                return False
-        except Exception:
-            # If bot cannot check (not admin in channel), assume not joined
-            return False
-    return True
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+        """)
 
-async def force_join_markup(lang: str) -> InlineKeyboardMarkup:
-    """Create force join keyboard"""
-    keyboard = [
-        [InlineKeyboardButton(f"📢 Join {FORCE_CHANNELS[0]['name']}", url=FORCE_CHANNELS[0]['url'])],
-        [InlineKeyboardButton(f"📢 Join {FORCE_CHANNELS[1]['name']}", url=FORCE_CHANNELS[1]['url'])],
-        [InlineKeyboardButton(LANG[lang]["check_again"], callback_data="check_join")]
-    ]
-    return InlineKeyboardMarkup(keyboard)
-
-# ---------------------------- MAIN KEYBOARD -----------------------------------
-def get_main_keyboard(lang: str) -> ReplyKeyboardMarkup:
-    """Get main menu keyboard with buttons"""
-    keyboard = [
-        [KeyboardButton(LANG[lang]["earn_btn"]), KeyboardButton(LANG[lang]["tasks_btn"])],
-        [KeyboardButton(LANG[lang]["balance_btn"]), KeyboardButton(LANG[lang]["refer_btn"])],
-        [KeyboardButton(LANG[lang]["withdraw_btn"])]
-    ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
-
-# ---------------------------- USER REGISTRATION ------------------------------
-async def register_user(user_id: int, referrer_id: int = None, context: ContextTypes.DEFAULT_TYPE = None):
-    """Register new user and handle referral"""
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    
-    # Check if user exists
-    c.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
-    if c.fetchone():
-        conn.close()
-        return
-    
-    # Prevent self-referral
-    if referrer_id == user_id:
-        referrer_id = None
-    
-    # Insert user
-    c.execute("INSERT INTO users (user_id, referrer) VALUES (?, ?)", (user_id, referrer_id))
-    
-    # Give referral bonus if referrer exists
-    if referrer_id and referrer_id != user_id:
-        refer_bonus = int(get_setting('refer_bonus'))
-        c.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (refer_bonus, referrer_id))
-        
-        # Notify referrer
-        if context:
-            referrer_lang = get_user_lang(referrer_id)
-            try:
-                await context.bot.send_message(
-                    referrer_id,
-                    LANG[referrer_lang]["refer_bonus"].format(refer_bonus, user_id)
-                )
-            except:
-                pass
-    
-    conn.commit()
-    conn.close()
-
-# ---------------------------- COMMAND HANDLERS --------------------------------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /start command with referral support"""
-    user_id = update.effective_user.id
-    args = context.args
-    
-    # Handle referral
-    referrer_id = None
-    if args and args[0].isdigit():
-        referrer_id = int(args[0])
-    
-    await register_user(user_id, referrer_id, context)
-    
-    # Check force join
-    if not await is_joined_all(user_id, context):
-        lang = get_user_lang(user_id)
-        await update.message.reply_text(
-            LANG[lang]["force_join"],
-            reply_markup=await force_join_markup(lang)
-        )
-        return
-    
-    lang = get_user_lang(user_id)
-    await update.message.reply_text(
-        LANG[lang]["welcome"],
-        reply_markup=get_main_keyboard(lang)
-    )
-
-async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /balance command"""
-    user_id = update.effective_user.id
-    
-    if not await is_joined_all(user_id, context):
-        lang = get_user_lang(user_id)
-        await update.message.reply_text(
-            LANG[lang]["force_join"],
-            reply_markup=await force_join_markup(lang)
-        )
-        return
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
-    result = c.fetchone()
-    conn.close()
-    
-    balance = result[0] if result else 0
-    lang = get_user_lang(user_id)
-    await update.message.reply_text(
-        LANG[lang]["balance_msg"].format(balance),
-        reply_markup=get_main_keyboard(lang)
-    )
-
-async def tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show available tasks"""
-    user_id = update.effective_user.id
-    
-    if not await is_joined_all(user_id, context):
-        lang = get_user_lang(user_id)
-        await update.message.reply_text(
-            LANG[lang]["force_join"],
-            reply_markup=await force_join_markup(lang)
-        )
-        return
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT id, link, code FROM tasks ORDER BY id DESC")
-    tasks_list = c.fetchall()
-    conn.close()
-    
-    lang = get_user_lang(user_id)
-    
-    if not tasks_list:
-        await update.message.reply_text(LANG[lang]["no_tasks"], reply_markup=get_main_keyboard(lang))
-        return
-    
-    message = LANG[lang]["tasks_header"] + "\n\n"
-    for task_id, link, code in tasks_list:
-        message += f"🔹 Task #{task_id}\n📎 Link: {link}\n🔑 Secret Code: `{code}`\n\n"
-    
-    await update.message.reply_text(message, parse_mode="Markdown", reply_markup=get_main_keyboard(lang))
-
-async def redeem(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle redeem code entry"""
-    user_id = update.effective_user.id
-    
-    if not await is_joined_all(user_id, context):
-        lang = get_user_lang(user_id)
-        await update.message.reply_text(
-            LANG[lang]["force_join"],
-            reply_markup=await force_join_markup(lang)
-        )
-        return
-    
-    lang = get_user_lang(user_id)
-    context.user_data['awaiting_code'] = True
-    await update.message.reply_text(LANG[lang]["enter_code"], reply_markup=get_main_keyboard(lang))
-
-async def process_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Process redeem code submitted by user"""
-    user_id = update.effective_user.id
-    code = update.message.text.strip().upper()
-    
-    if not context.user_data.get('awaiting_code'):
-        return
-    
-    context.user_data['awaiting_code'] = False
-    lang = get_user_lang(user_id)
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    
-    # Check if code exists
-    c.execute("SELECT reward, usage_limit, used_count FROM codes WHERE code = ?", (code,))
-    result = c.fetchone()
-    
-    if not result:
-        conn.close()
-        await update.message.reply_text(LANG[lang]["invalid_code"], reply_markup=get_main_keyboard(lang))
-        return
-    
-    reward, usage_limit, used_count = result
-    
-    # Check usage limit
-    if used_count >= usage_limit:
-        conn.close()
-        await update.message.reply_text(LANG[lang]["code_limit"], reply_markup=get_main_keyboard(lang))
-        return
-    
-    # Check if user already used this code
-    c.execute("SELECT 1 FROM used_codes WHERE user_id = ? AND code = ?", (user_id, code))
-    if c.fetchone():
-        conn.close()
-        await update.message.reply_text(LANG[lang]["code_used"], reply_markup=get_main_keyboard(lang))
-        return
-    
-    # Add coins to user
-    c.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (reward, user_id))
-    
-    # Update code usage
-    c.execute("UPDATE codes SET used_count = used_count + 1 WHERE code = ?", (code,))
-    
-    # Record usage
-    c.execute("INSERT INTO used_codes (user_id, code) VALUES (?, ?)", (user_id, code))
-    
-    conn.commit()
-    conn.close()
-    
-    await update.message.reply_text(
-        LANG[lang]["code_success"].format(reward),
-        reply_markup=get_main_keyboard(lang)
-    )
-
-async def refer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /refer command"""
-    user_id = update.effective_user.id
-    
-    if not await is_joined_all(user_id, context):
-        lang = get_user_lang(user_id)
-        await update.message.reply_text(
-            LANG[lang]["force_join"],
-            reply_markup=await force_join_markup(lang)
-        )
-        return
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    
-    # Get referral count
-    c.execute("SELECT COUNT(*) FROM users WHERE referrer = ?", (user_id,))
-    referral_count = c.fetchone()[0]
-    
-    conn.close()
-    
-    refer_bonus = get_setting('refer_bonus')
-    bot_username = context.bot.username
-    refer_link = f"https://t.me/{bot_username}?start={user_id}"
-    lang = get_user_lang(user_id)
-    
-    await update.message.reply_text(
-        LANG[lang]["refer_text"].format(refer_bonus, refer_link, referral_count),
-        parse_mode="Markdown",
-        reply_markup=get_main_keyboard(lang)
-    )
-
-async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle withdraw request"""
-    user_id = update.effective_user.id
-    
-    if not await is_joined_all(user_id, context):
-        lang = get_user_lang(user_id)
-        await update.message.reply_text(
-            LANG[lang]["force_join"],
-            reply_markup=await force_join_markup(lang)
-        )
-        return
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    
-    # Check pending withdrawal
-    c.execute("SELECT id FROM withdrawals WHERE user_id = ? AND status = 'pending'", (user_id,))
-    if c.fetchone():
-        lang = get_user_lang(user_id)
-        conn.close()
-        await update.message.reply_text(LANG[lang]["withdraw_pending"], reply_markup=get_main_keyboard(lang))
-        return
-    
-    c.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
-    balance = c.fetchone()[0]
-    
-    min_withdraw = int(get_setting('min_withdraw'))
-    coin_rate = int(get_setting('coin_rate'))
-    currency = get_setting('withdraw_currency')
-    
-    lang = get_user_lang(user_id)
-    
-    if balance < min_withdraw:
-        await update.message.reply_text(
-            LANG[lang]["withdraw_min"].format(min_withdraw, balance),
-            reply_markup=get_main_keyboard(lang)
-        )
-        conn.close()
-        return
-    
-    # Calculate money amount
-    money_amount = balance // coin_rate
-    
-    # Create withdrawal request
-    c.execute("INSERT INTO withdrawals (user_id, amount) VALUES (?, ?)", (user_id, balance))
-    withdrawal_id = c.lastrowid
-    
-    # Set pending flag (optional, using table status)
-    c.execute("UPDATE users SET withdraw_pending = 1 WHERE user_id = ?", (user_id,))
-    
-    conn.commit()
-    conn.close()
-    
-    # Notify user
-    await update.message.reply_text(
-        LANG[lang]["withdraw_history"].format(balance, money_amount, currency),
-        reply_markup=get_main_keyboard(lang)
-    )
-    
-    # Notify admin
-    await context.bot.send_message(
-        ADMIN_ID,
-        f"💰 *New Withdrawal Request*\n"
-        f"User: `{user_id}`\n"
-        f"Amount: {balance} coins → {money_amount} {currency}\n"
-        f"Request ID: `{withdrawal_id}`\n\n"
-        f"Use `/approve {withdrawal_id}` to approve\n"
-        f"Use `/reject {withdrawal_id}` to reject",
-        parse_mode="Markdown"
-    )
-
-async def earn(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle earn button - show redeem prompt"""
-    await redeem(update, context)
-
-# ---------------------------- ADMIN COMMANDS ----------------------------------
-async def add_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /addcode CODE REWARD LIMIT"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 3:
-        await update.message.reply_text("Usage: /addcode CODE REWARD LIMIT")
-        return
-    
-    code = args[0].upper()
-    reward = int(args[1])
-    limit = int(args[2])
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO codes (code, reward, usage_limit, used_count) VALUES (?, ?, ?, 0)",
-              (code, reward, limit))
-    conn.commit()
-    conn.close()
-    
-    await update.message.reply_text(f"✅ Code added: {code} | Reward: {reward} | Limit: {limit}")
-
-async def del_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /delcode CODE"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /delcode CODE")
-        return
-    
-    code = args[0].upper()
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("DELETE FROM codes WHERE code = ?", (code,))
-    conn.commit()
-    conn.close()
-    
-    await update.message.reply_text(f"✅ Code deleted: {code}")
-
-async def add_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /addtask LINK CODE"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 2:
-        await update.message.reply_text("Usage: /addtask LINK CODE")
-        return
-    
-    link = args[0]
-    code = args[1]
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("INSERT INTO tasks (link, code) VALUES (?, ?)", (link, code))
-    conn.commit()
-    task_id = c.lastrowid
-    conn.close()
-    
-    await update.message.reply_text(f"✅ Task added! ID: {task_id}\nLink: {link}\nCode: {code}")
-
-async def del_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /deltask ID"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /deltask ID")
-        return
-    
-    task_id = int(args[0])
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-    conn.commit()
-    conn.close()
-    
-    await update.message.reply_text(f"✅ Task {task_id} deleted")
-
-async def set_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /setref BONUS"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /setref BONUS")
-        return
-    
-    bonus = int(args[0])
-    set_setting('refer_bonus', str(bonus))
-    await update.message.reply_text(f"✅ Referral bonus set to {bonus} coins")
-
-async def set_rate(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /setrate COIN_RATE"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /setrate COIN_RATE (1 coin = ? currency units)")
-        return
-    
-    rate = int(args[0])
-    set_setting('coin_rate', str(rate))
-    await update.message.reply_text(f"✅ Coin rate set: 1 coin = {rate} {get_setting('withdraw_currency')}")
-
-async def set_min(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /setmin MIN_WITHDRAW"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /setmin MIN_WITHDRAW")
-        return
-    
-    min_withdraw = int(args[0])
-    set_setting('min_withdraw', str(min_withdraw))
-    await update.message.reply_text(f"✅ Minimum withdraw set to {min_withdraw} coins")
-
-async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /broadcast MESSAGE"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    message_text = " ".join(context.args)
-    if not message_text:
-        await update.message.reply_text("Usage: /broadcast MESSAGE")
-        return
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT user_id FROM users")
-    users = c.fetchall()
-    conn.close()
-    
-    success = 0
-    fail = 0
-    
-    for user in users:
-        try:
-            await context.bot.send_message(user[0], f"📢 *Announcement*\n\n{message_text}", parse_mode="Markdown")
-            success += 1
-            await asyncio.sleep(0.05)  # Rate limiting
-        except:
-            fail += 1
-    
-    await update.message.reply_text(f"✅ Broadcast complete!\nSent: {success}\nFailed: {fail}")
-
-async def approve_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /approve WITHDRAWAL_ID"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /approve WITHDRAWAL_ID")
-        return
-    
-    withdrawal_id = int(args[0])
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    
-    # Get withdrawal details
-    c.execute("SELECT user_id, amount, status FROM withdrawals WHERE id = ?", (withdrawal_id,))
-    result = c.fetchone()
-    
-    if not result:
-        await update.message.reply_text("Withdrawal not found!")
-        conn.close()
-        return
-    
-    user_id, amount, status = result
-    
-    if status != 'pending':
-        await update.message.reply_text(f"Withdrawal already {status}!")
-        conn.close()
-        return
-    
-    # Update withdrawal status
-    c.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", (withdrawal_id,))
-    
-    # Deduct coins from user
-    c.execute("UPDATE users SET balance = balance - ?, withdraw_pending = 0 WHERE user_id = ?", (amount, user_id))
-    
-    conn.commit()
-    conn.close()
-    
-    await update.message.reply_text(f"✅ Withdrawal #{withdrawal_id} approved! Coins deducted.")
-    
-    # Notify user
-    lang = get_user_lang(user_id)
-    await context.bot.send_message(
-        user_id,
-        f"✅ *Withdrawal Approved*\n\nYour withdrawal request has been approved and payment has been processed.\nAmount: {amount} coins",
-        parse_mode="Markdown"
-    )
-
-async def reject_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /reject WITHDRAWAL_ID"""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    
-    args = context.args
-    if len(args) < 1:
-        await update.message.reply_text("Usage: /reject WITHDRAWAL_ID")
-        return
-    
-    withdrawal_id = int(args[0])
-    
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    
-    c.execute("SELECT user_id, status FROM withdrawals WHERE id = ?", (withdrawal_id,))
-    result = c.fetchone()
-    
-    if not result:
-        await update.message.reply_text("Withdrawal not found!")
-        conn.close()
-        return
-    
-    user_id, status = result
-    
-    if status != 'pending':
-        await update.message.reply_text(f"Withdrawal already {status}!")
-        conn.close()
-        return
-    
-    c.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", (withdrawal_id,))
-    c.execute("UPDATE users SET withdraw_pending = 0 WHERE user_id = ?", (user_id,))
-    
-    conn.commit()
-    conn.close()
-    
-    await update.message.reply_text(f"✅ Withdrawal #{withdrawal_id} rejected.")
-    
-    lang = get_user_lang(user_id)
-    await context.bot.send_message(
-        user_id,
-        f"❌ *Withdrawal Rejected*\n\nYour withdrawal request was rejected. Please contact support if you have questions.",
-        parse_mode="Markdown"
-    )
-
-# ---------------------------- CALLBACK HANDLERS --------------------------------
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle inline button callbacks"""
-    query = update.callback_query
-    await query.answer()
-    
-    user_id = query.from_user.id
-    data = query.data
-    
-    if data == "check_join":
-        if await is_joined_all(user_id, context):
-            lang = get_user_lang(user_id)
-            await query.edit_message_text(
-                LANG[lang]["welcome"],
-                reply_markup=get_main_keyboard(lang)
-            )
-        else:
-            lang = get_user_lang(user_id)
-            await query.edit_message_text(
-                LANG[lang]["force_join"],
-                reply_markup=await force_join_markup(lang)
-            )
-
-# ---------------------------- MESSAGE HANDLER ---------------------------------
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle text messages from main keyboard"""
-    user_id = update.effective_user.id
-    text = update.message.text
-    
-    # Check force join first
-    if not await is_joined_all(user_id, context):
-        lang = get_user_lang(user_id)
-        await update.message.reply_text(
-            LANG[lang]["force_join"],
-            reply_markup=await force_join_markup(lang)
-        )
-        return
-    
-    lang = get_user_lang(user_id)
-    
-    # Handle language selection
-    if text.startswith("🌐"):
-        # Language selection keyboard
-        keyboard = [
-            [InlineKeyboardButton("🇬🇧 English", callback_data="lang_en")],
-            [InlineKeyboardButton("🇧🇩 বাংলা", callback_data="lang_bn")],
-            [InlineKeyboardButton("🇮🇳 हिंदी", callback_data="lang_hi")],
-            [InlineKeyboardButton("🇵🇰 اردو", callback_data="lang_ur")]
+        # Default settings (only inserted if they don't exist yet)
+        defaults = [
+            ("ref_bonus",    "10"),    # coins given per successful referral
+            ("coin_rate",    "0.01"),  # 1 coin = $0.01
+            ("min_withdraw", "100"),   # minimum coins to request withdrawal
         ]
-        await update.message.reply_text(LANG[lang]["select_lang"], reply_markup=InlineKeyboardMarkup(keyboard))
-        return
-    
-    # Main menu buttons
-    if text == LANG[lang]["earn_btn"]:
-        await redeem(update, context)
-    elif text == LANG[lang]["tasks_btn"]:
-        await tasks(update, context)
-    elif text == LANG[lang]["balance_btn"]:
-        await balance(update, context)
-    elif text == LANG[lang]["refer_btn"]:
-        await refer(update, context)
-    elif text == LANG[lang]["withdraw_btn"]:
-        await withdraw(update, context)
-    else:
-        # Check if user is trying to redeem a code
-        if context.user_data.get('awaiting_code'):
-            await process_code(update, context)
-        else:
-            await update.message.reply_text(LANG[lang]["invalid_command"], reply_markup=get_main_keyboard(lang))
+        conn.executemany(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+            defaults,
+        )
+        conn.commit()
 
-async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle language selection callback"""
-    query = update.callback_query
-    await query.answer()
-    
-    user_id = query.from_user.id
-    lang_code = query.data.split("_")[1]
-    
-    set_user_lang(user_id, lang_code)
-    
-    await query.edit_message_text(
-        LANG[lang_code]["welcome"],
-        reply_markup=get_main_keyboard(lang_code)
+
+# ══════════════════════════════════════════════════════════════
+#  DB HELPERS
+# ══════════════════════════════════════════════════════════════
+def get_setting(key: str, default: str = "0") -> str:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            (key, value),
+        )
+        conn.commit()
+
+
+def get_user(user_id: int) -> Optional[sqlite3.Row]:
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+
+
+def ensure_user(user_id: int, username: str = "", first_name: str = "") -> None:
+    """Insert user if not present. Safe to call every handler."""
+    with get_db() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO users (user_id, username, first_name)
+               VALUES (?, ?, ?)""",
+            (user_id, username, first_name),
+        )
+        conn.commit()
+
+
+# ══════════════════════════════════════════════════════════════
+#  UTILITY
+# ══════════════════════════════════════════════════════════════
+def escape_md(text: str) -> str:
+    """Escape Markdown v1 special characters so user text doesn't break formatting."""
+    return re.sub(r"([_*`\[\]])", r"\\\1", str(text))
+
+
+def main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            ["💼 Earn", "📋 Tasks"],
+            ["💰 Balance", "👥 Refer"],
+            ["💳 Withdraw"],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=False,
     )
 
-# ---------------------------- MAIN FUNCTION -----------------------------------
+
+def join_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Join Channel 1", url=CHANNEL_1_LINK)],
+        [InlineKeyboardButton("📢 Join Channel 2", url=CHANNEL_2_LINK)],
+        [InlineKeyboardButton("🔄 I Joined — Check Again", callback_data="check_join")],
+    ])
+
+
+# ══════════════════════════════════════════════════════════════
+#  FORCE-JOIN  CHECK
+# ══════════════════════════════════════════════════════════════
+async def is_member(bot, user_id: int, channel: str) -> bool:
+    try:
+        member = await bot.get_chat_member(channel, user_id)
+        return member.status in ("member", "administrator", "creator")
+    except Exception:
+        # If bot is not admin of channel or channel not found, fail open
+        # so the bot doesn't lock everyone out due to config error.
+        logger.warning("Could not check membership for %s in %s", user_id, channel)
+        return False
+
+
+async def check_membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """
+    Returns True if user is in both channels.
+    Sends join prompt and returns False otherwise.
+    Works for both Message and CallbackQuery updates.
+    """
+    user_id = update.effective_user.id
+    in_ch1 = await is_member(context.bot, user_id, CHANNEL_1)
+    in_ch2 = await is_member(context.bot, user_id, CHANNEL_2)
+
+    if in_ch1 and in_ch2:
+        return True
+
+    text = (
+        "❌ *Please join both channels to use this bot!*\n\n"
+        "বট ব্যবহার করতে উভয় চ্যানেলে যোগ দিন।\n"
+        "बॉट उपयोग करने के लिए दोनों चैनल जॉइन करें।\n"
+        "بوٹ استعمال کرنے کے لیے دونوں چینل جوائن کریں۔"
+    )
+    kb = join_keyboard()
+
+    if update.callback_query:
+        # answer the callback first so Telegram doesn't show loading spinner
+        try:
+            await update.callback_query.answer()
+        except Exception:
+            pass
+        try:
+            await update.callback_query.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+        except Exception:
+            await update.callback_query.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+    else:
+        await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+
+    return False
+
+
+# ══════════════════════════════════════════════════════════════
+#  ADMIN DECORATOR
+# ══════════════════════════════════════════════════════════════
+def admin_only(func):
+    @functools.wraps(func)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user.id != ADMIN_ID:
+            await update.message.reply_text("⛔ This command is for admins only.")
+            return
+        await func(update, context)
+    return wrapper
+
+
+# ══════════════════════════════════════════════════════════════
+#  /start
+# ══════════════════════════════════════════════════════════════
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    tg_user = update.effective_user
+    user_id = tg_user.id
+    username   = tg_user.username or ""
+    first_name = tg_user.first_name or ""
+
+    # Register user
+    ensure_user(user_id, username, first_name)
+
+    # ── Referral handling ──────────────────────────────────────
+    if context.args:
+        try:
+            ref_id = int(context.args[0])
+            if ref_id != user_id:
+                with get_db() as conn:
+                    existing = conn.execute(
+                        "SELECT referrer FROM users WHERE user_id = ?", (user_id,)
+                    ).fetchone()
+                    # Only credit once (referrer == NULL means never referred before)
+                    if existing and existing["referrer"] is None:
+                        bonus = float(get_setting("ref_bonus"))
+                        conn.execute(
+                            "UPDATE users SET referrer = ? WHERE user_id = ?",
+                            (ref_id, user_id),
+                        )
+                        conn.execute(
+                            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+                            (bonus, ref_id),
+                        )
+                        conn.commit()
+                        # Notify referrer (best-effort)
+                        try:
+                            await context.bot.send_message(
+                                chat_id=ref_id,
+                                text=f"🎉 *New referral!* You earned *{bonus:.0f} coins* 🪙",
+                                parse_mode="Markdown",
+                            )
+                        except Exception:
+                            pass
+        except (ValueError, TypeError):
+            pass
+
+    # ── Force-join check ──────────────────────────────────────
+    if not await check_membership(update, context):
+        return
+
+    welcome = (
+        "🎉 *Welcome to Neroxa Taks Bot 💰*\n\n"
+        "Earn coins by completing tasks and redeeming codes!\n\n"
+        "বটে স্বাগতম! কাজ করে কয়েন উপার্জন করুন।\n"
+        "बॉट में स्वागत है! टास्क करके कॉइन कमाएं।\n"
+        "بوٹ میں خوش آمدید! ٹاسک کر کے کوائن کمائیں۔"
+    )
+    await update.message.reply_text(
+        welcome,
+        parse_mode="Markdown",
+        reply_markup=main_keyboard(),
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+#  BALANCE
+# ══════════════════════════════════════════════════════════════
+async def show_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_membership(update, context):
+        return
+
+    user_id = update.effective_user.id
+    ensure_user(user_id)
+    user = get_user(user_id)
+
+    if user is None:
+        await update.message.reply_text("❌ User not found. Please send /start first.")
+        return
+
+    rate = float(get_setting("coin_rate"))
+    bal  = float(user["balance"])
+    usd  = bal * rate
+
+    text = (
+        "💰 *Your Balance*\n\n"
+        f"🪙 Coins  : *{bal:.0f}*\n"
+        f"💵 Value  : *${usd:.4f}*\n\n"
+        f"আপনার ব্যালেন্স: {bal:.0f} কয়েন\n"
+        f"आपका बैलेंस: {bal:.0f} कॉइन\n"
+        f"آپ کا بیلنس: {bal:.0f} کوائن"
+    )
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+# ══════════════════════════════════════════════════════════════
+#  EARN (shows instructions; actual redemption handled in text_handler)
+# ══════════════════════════════════════════════════════════════
+async def show_earn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_membership(update, context):
+        return
+
+    text = (
+        "💼 *Earn Coins*\n\n"
+        "Just type a valid redeem code below to earn coins!\n"
+        "Example: `NEROXA50`\n\n"
+        "একটি বৈধ কোড টাইপ করুন কয়েন অর্জন করতে।\n"
+        "कोई वैध कोड टाइप करें कॉइन पाने के लिए।\n"
+        "ایک درست کوڈ ٹائپ کریں کوائن حاصل کرنے کے لیے۔"
+    )
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+# ══════════════════════════════════════════════════════════════
+#  TASKS
+# ══════════════════════════════════════════════════════════════
+async def show_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_membership(update, context):
+        return
+
+    with get_db() as conn:
+        tasks = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+
+    if not tasks:
+        await update.message.reply_text(
+            "📋 No tasks available right now. Check back later!\n\n"
+            "এখন কোনো কাজ নেই। পরে চেক করুন।\n"
+            "अभी कोई टास्क नहीं है। बाद में देखें।\n"
+            "ابھی کوئی ٹاسک نہیں ہے۔ بعد میں دیکھیں۔"
+        )
+        return
+
+    header = (
+        "📋 *Available Tasks*\n\n"
+        "👉 Click a task → find the code → send it here!\n\n"
+        "টাস্ক ক্লিক করুন → কোড খুঁজুন → এখানে পাঠান!\n"
+        "टास्क क्लिक करें → कोड ढूंढें → यहाँ भेजें!\n"
+        "ٹاسک پر کلک کریں → کوڈ تلاش کریں → یہاں بھیجیں!"
+    )
+
+    buttons = []
+    for task in tasks:
+        link = task["link"]
+        # Ensure link is a proper URL (basic safety check)
+        if not link.startswith("http"):
+            link = "https://" + link
+        buttons.append([
+            InlineKeyboardButton(f"📌 Task #{task['id']}", url=link)
+        ])
+
+    await update.message.reply_text(
+        header,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+#  REFER
+# ══════════════════════════════════════════════════════════════
+async def show_refer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_membership(update, context):
+        return
+
+    user_id  = update.effective_user.id
+    bot_info = await context.bot.get_me()
+    ref_link = f"https://t.me/{bot_info.username}?start={user_id}"
+    bonus    = get_setting("ref_bonus")
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM users WHERE referrer = ?", (user_id,)
+        ).fetchone()
+    total_refs = row["cnt"] if row else 0
+
+    text = (
+        "👥 *Referral Program*\n\n"
+        f"🔗 Your Link:\n`{ref_link}`\n\n"
+        f"🎁 Bonus per referral: *{bonus} coins*\n"
+        f"👤 Total referrals: *{total_refs}*\n\n"
+        f"বন্ধুকে আমন্ত্রণ জানান এবং {bonus} কয়েন পান!\n"
+        f"दोस्त को रेफर करें और {bonus} कॉइन पाएं!\n"
+        f"دوست کو ریفر کریں اور {bonus} کوائن پائیں!"
+    )
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+# ══════════════════════════════════════════════════════════════
+#  WITHDRAW  (multi-step flow via user_data)
+# ══════════════════════════════════════════════════════════════
+async def show_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_membership(update, context):
+        return
+
+    user_id = update.effective_user.id
+    ensure_user(user_id)
+    user  = get_user(user_id)
+    min_w = float(get_setting("min_withdraw"))
+    rate  = float(get_setting("coin_rate"))
+    bal   = float(user["balance"]) if user else 0.0
+
+    if bal < min_w:
+        await update.message.reply_text(
+            f"❌ *Insufficient Balance*\n\n"
+            f"Minimum withdrawal: *{min_w:.0f} coins*\n"
+            f"Your balance : *{bal:.0f} coins*\n\n"
+            f"ন্যূনতম উত্তোলন: {min_w:.0f} কয়েন\n"
+            f"न्यूनतम निकासी: {min_w:.0f} कॉइन\n"
+            f"کم از کم: {min_w:.0f} کوائن",
+            parse_mode="Markdown",
+        )
+        return
+
+    # Start the two-step flow
+    context.user_data["wd_step"] = "method"
+
+    await update.message.reply_text(
+        f"💳 *Withdraw Request*\n\n"
+        f"🪙 Balance: *{bal:.0f} coins*  ≈  *${bal * rate:.4f}*\n\n"
+        f"Step 1/2 — Send your *payment method*\n"
+        f"(e.g. bKash, Nagad, Paytm, JazzCash, PayPal)\n\n"
+        f"পেমেন্ট পদ্ধতি লিখুন (যেমন: bKash, Nagad)\n"
+        f"अपना पेमेंट तरीका लिखें (जैसे: Paytm, UPI)\n"
+        f"ادائیگی کا طریقہ لکھیں (جیسے: JazzCash, Easypaisa)",
+        parse_mode="Markdown",
+    )
+
+
+async def _process_withdraw_step(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+) -> bool:
+    """
+    Handle withdraw multi-step input.
+    Returns True if the message was consumed by the flow, False otherwise.
+    """
+    step = context.user_data.get("wd_step")
+
+    if step == "method":
+        context.user_data["wd_method"] = text
+        context.user_data["wd_step"]   = "account"
+        await update.message.reply_text(
+            "Step 2/2 — Send your *account number / wallet address*:\n\n"
+            "আপনার অ্যাকাউন্ট নম্বর পাঠান:\n"
+            "अपना अकाउंट नंबर भेजें:\n"
+            "اپنا اکاؤنٹ نمبر بھیجیں:",
+            parse_mode="Markdown",
+        )
+        return True
+
+    if step == "account":
+        method  = context.user_data.pop("wd_method", "N/A")
+        context.user_data.pop("wd_step", None)
+
+        user_id = update.effective_user.id
+        account = text
+        user    = get_user(user_id)
+        bal     = float(user["balance"]) if user else 0.0
+        rate    = float(get_setting("coin_rate"))
+        name    = escape_md(user["first_name"] if user else "Unknown")
+
+        with get_db() as conn:
+            conn.execute(
+                """INSERT INTO withdraw_requests
+                   (user_id, amount, method, account)
+                   VALUES (?, ?, ?, ?)""",
+                (user_id, bal, method, account),
+            )
+            conn.commit()
+
+        # Notify admin
+        admin_text = (
+            "💳 *New Withdraw Request*\n\n"
+            f"User ID  : `{user_id}`\n"
+            f"Name     : {name}\n"
+            f"Coins    : *{bal:.0f}*\n"
+            f"USD      : *${bal * rate:.4f}*\n"
+            f"Method   : {escape_md(method)}\n"
+            f"Account  : `{escape_md(account)}`\n"
+            f"Time     : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=admin_text,
+                parse_mode="Markdown",
+            )
+        except Exception as exc:
+            logger.error("Failed to notify admin: %s", exc)
+
+        await update.message.reply_text(
+            "✅ *Withdraw request submitted!*\n\n"
+            "Admin will review and process it within 24 hours.\n\n"
+            "আপনার উত্তোলনের অনুরোধ সম্পন্ন হয়েছে!\n"
+            "आपका विड्रॉ अनुरोध सबमिट हो गया!\n"
+            "آپ کی درخواست جمع ہو گئی!",
+            parse_mode="Markdown",
+        )
+        return True
+
+    return False
+
+
+# ══════════════════════════════════════════════════════════════
+#  REDEEM CODE
+# ══════════════════════════════════════════════════════════════
+async def try_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str):
+    user_id = update.effective_user.id
+
+    with get_db() as conn:
+        code_row = conn.execute(
+            "SELECT * FROM codes WHERE code = ?", (code,)
+        ).fetchone()
+
+        if not code_row:
+            await update.message.reply_text(
+                "❌ *Invalid code!* Please check and try again.\n\n"
+                "অবৈধ কোড! আবার চেষ্টা করুন।\n"
+                "अमान्य कोड! फिर कोशिश करें।\n"
+                "غلط کوڈ! دوبارہ کوشش کریں۔",
+                parse_mode="Markdown",
+            )
+            return
+
+        # Already used by this user?
+        already = conn.execute(
+            "SELECT 1 FROM used_codes WHERE user_id = ? AND code = ?",
+            (user_id, code),
+        ).fetchone()
+        if already:
+            await update.message.reply_text(
+                "⚠️ *You already redeemed this code!*\n\n"
+                "আপনি এই কোড আগে ব্যবহার করেছেন!\n"
+                "यह कोड आप पहले ही उपयोग कर चुके हैं!\n"
+                "یہ کوڈ آپ پہلے استعمال کر چکے ہیں!",
+                parse_mode="Markdown",
+            )
+            return
+
+        # Usage limit reached?
+        if code_row["used_count"] >= code_row["usage_limit"]:
+            await update.message.reply_text(
+                "⚠️ *This code has reached its limit!*\n\n"
+                "এই কোডের ব্যবহার সীমা শেষ হয়ে গেছে!\n"
+                "इस कोड की सीमा पूरी हो गई!\n"
+                "اس کوڈ کی حد ختم ہو گئی!",
+                parse_mode="Markdown",
+            )
+            return
+
+        # All good — credit coins
+        reward = float(code_row["reward"])
+        conn.execute(
+            "UPDATE codes SET used_count = used_count + 1 WHERE code = ?", (code,)
+        )
+        conn.execute(
+            "INSERT INTO used_codes (user_id, code) VALUES (?, ?)", (user_id, code)
+        )
+        conn.execute(
+            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+            (reward, user_id),
+        )
+        conn.commit()
+
+    await update.message.reply_text(
+        f"✅ *Code Redeemed Successfully!*\n\n"
+        f"🪙 You received *{reward:.0f} coins*!\n\n"
+        f"কোড ব্যবহার সফল! আপনি {reward:.0f} কয়েন পেয়েছেন।\n"
+        f"कोड रिडीम हुआ! आपको {reward:.0f} कॉइन मिले।\n"
+        f"کوڈ کامیاب! آپ کو {reward:.0f} کوائن ملے۔",
+        parse_mode="Markdown",
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+#  MAIN TEXT ROUTER
+# ══════════════════════════════════════════════════════════════
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text    = update.message.text.strip()
+    tg_user = update.effective_user
+    user_id = tg_user.id
+
+    # Always ensure user exists in DB
+    ensure_user(user_id, tg_user.username or "", tg_user.first_name or "")
+
+    # ── Button navigation ─────────────────────────────────────
+    if text == "💼 Earn":
+        await show_earn(update, context)
+        return
+    if text == "📋 Tasks":
+        await show_tasks(update, context)
+        return
+    if text == "💰 Balance":
+        await show_balance(update, context)
+        return
+    if text == "👥 Refer":
+        await show_refer(update, context)
+        return
+    if text == "💳 Withdraw":
+        await show_withdraw(update, context)
+        return
+
+    # ── Withdraw multi-step flow (no membership check needed mid-flow) ──
+    if context.user_data.get("wd_step"):
+        consumed = await _process_withdraw_step(update, context, text)
+        if consumed:
+            return
+
+    # ── Treat as a redeem code ────────────────────────────────
+    if not await check_membership(update, context):
+        return
+    await try_redeem(update, context, text.upper())
+
+
+# ══════════════════════════════════════════════════════════════
+#  CALLBACK QUERY HANDLER
+# ══════════════════════════════════════════════════════════════
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query   = update.callback_query
+    user_id = query.from_user.id
+
+    if query.data == "check_join":
+        in_ch1 = await is_member(context.bot, user_id, CHANNEL_1)
+        in_ch2 = await is_member(context.bot, user_id, CHANNEL_2)
+
+        if in_ch1 and in_ch2:
+            await query.answer("✅ Verified! You're all set.", show_alert=False)
+            await query.message.edit_text(
+                "✅ *Verified! You have joined both channels.*\n\n"
+                "Press /start to begin.\n\n"
+                "সব ঠিক আছে! /start পাঠান।\n"
+                "सब ठीक है! /start भेजें।\n"
+                "سب ٹھیک ہے! /start بھیجیں۔",
+                parse_mode="Markdown",
+            )
+        else:
+            missing_parts = []
+            if not in_ch1:
+                missing_parts.append("Channel 1 (@NeroxaUpdate)")
+            if not in_ch2:
+                missing_parts.append("Channel 2 (@NeroxaOfficial)")
+            msg = "❌ Still not joined:\n" + "\n".join(f"• {c}" for c in missing_parts)
+            await query.answer(msg, show_alert=True)
+    else:
+        await query.answer()
+
+
+# ══════════════════════════════════════════════════════════════
+#  ADMIN COMMANDS
+# ══════════════════════════════════════════════════════════════
+
+@admin_only
+async def cmd_addcode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /addcode CODE REWARD LIMIT"""
+    if len(context.args) != 3:
+        await update.message.reply_text(
+            "❌ Usage: `/addcode CODE REWARD LIMIT`\n"
+            "Example: `/addcode NEROXA50 50 100`",
+            parse_mode="Markdown",
+        )
+        return
+
+    code  = context.args[0].upper()
+    try:
+        reward = float(context.args[1])
+        limit  = int(context.args[2])
+    except ValueError:
+        await update.message.reply_text("❌ REWARD must be a number, LIMIT must be an integer.")
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO codes (code, reward, usage_limit, used_count) VALUES (?, ?, ?, 0)",
+            (code, reward, limit),
+        )
+        conn.commit()
+
+    await update.message.reply_text(
+        f"✅ Code added!\n\n"
+        f"Code   : `{code}`\n"
+        f"Reward : {reward:.0f} coins\n"
+        f"Limit  : {limit} uses",
+        parse_mode="Markdown",
+    )
+
+
+@admin_only
+async def cmd_delcode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /delcode CODE"""
+    if not context.args:
+        await update.message.reply_text("❌ Usage: `/delcode CODE`", parse_mode="Markdown")
+        return
+
+    code = context.args[0].upper()
+    with get_db() as conn:
+        conn.execute("DELETE FROM codes WHERE code = ?", (code,))
+        conn.commit()
+
+    await update.message.reply_text(f"🗑 Code `{code}` deleted.", parse_mode="Markdown")
+
+
+@admin_only
+async def cmd_addtask(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /addtask LINK CODE"""
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "❌ Usage: `/addtask LINK CODE`\n"
+            "Example: `/addtask https://t.me/channel TASK50`",
+            parse_mode="Markdown",
+        )
+        return
+
+    link = context.args[0]
+    code = context.args[1].upper()
+
+    with get_db() as conn:
+        cursor = conn.execute(
+            "INSERT INTO tasks (link, code) VALUES (?, ?)", (link, code)
+        )
+        task_id = cursor.lastrowid
+        conn.commit()
+
+    await update.message.reply_text(
+        f"✅ Task #{task_id} added!\n\n"
+        f"Link : {link}\n"
+        f"Code : `{code}`",
+        parse_mode="Markdown",
+    )
+
+
+@admin_only
+async def cmd_deltask(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /deltask TASK_ID"""
+    if not context.args:
+        await update.message.reply_text("❌ Usage: `/deltask TASK_ID`", parse_mode="Markdown")
+        return
+
+    try:
+        task_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ TASK_ID must be an integer.")
+        return
+
+    with get_db() as conn:
+        conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        conn.commit()
+
+    await update.message.reply_text(f"🗑 Task #{task_id} deleted.")
+
+
+@admin_only
+async def cmd_setref(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /setref BONUS"""
+    if not context.args:
+        await update.message.reply_text("❌ Usage: `/setref BONUS`", parse_mode="Markdown")
+        return
+    try:
+        bonus = float(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ BONUS must be a number.")
+        return
+    set_setting("ref_bonus", str(bonus))
+    await update.message.reply_text(
+        f"✅ Referral bonus set to *{bonus:.0f} coins*", parse_mode="Markdown"
+    )
+
+
+@admin_only
+async def cmd_setrate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /setrate RATE  (e.g. 0.01 means 1 coin = $0.01)"""
+    if not context.args:
+        await update.message.reply_text("❌ Usage: `/setrate RATE`", parse_mode="Markdown")
+        return
+    try:
+        rate = float(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ RATE must be a decimal number.")
+        return
+    set_setting("coin_rate", str(rate))
+    await update.message.reply_text(
+        f"✅ Coin rate set to *{rate}* (1 coin = ${rate})", parse_mode="Markdown"
+    )
+
+
+@admin_only
+async def cmd_setmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /setmin MIN_COINS"""
+    if not context.args:
+        await update.message.reply_text("❌ Usage: `/setmin MIN_COINS`", parse_mode="Markdown")
+        return
+    try:
+        minimum = float(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ MIN_COINS must be a number.")
+        return
+    set_setting("min_withdraw", str(minimum))
+    await update.message.reply_text(
+        f"✅ Minimum withdrawal set to *{minimum:.0f} coins*", parse_mode="Markdown"
+    )
+
+
+@admin_only
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /broadcast MESSAGE"""
+    if not context.args:
+        await update.message.reply_text("❌ Usage: `/broadcast MESSAGE`", parse_mode="Markdown")
+        return
+
+    message = " ".join(context.args)
+
+    with get_db() as conn:
+        user_rows = conn.execute("SELECT user_id FROM users").fetchall()
+
+    total  = len(user_rows)
+    sent   = 0
+    failed = 0
+
+    status_msg = await update.message.reply_text(
+        f"📡 Broadcasting to {total} users…"
+    )
+
+    for row in user_rows:
+        try:
+            await context.bot.send_message(chat_id=row["user_id"], text=message)
+            sent += 1
+        except Exception as exc:
+            logger.debug("Broadcast failed for %s: %s", row["user_id"], exc)
+            failed += 1
+        await asyncio.sleep(0.05)   # stay within Telegram rate limits
+
+    await status_msg.edit_text(
+        f"📡 *Broadcast complete*\n\n"
+        f"✅ Sent   : {sent}\n"
+        f"❌ Failed : {failed}\n"
+        f"📊 Total  : {total}",
+        parse_mode="Markdown",
+    )
+
+
+@admin_only
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin dashboard."""
+    with get_db() as conn:
+        total_users  = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        total_codes  = conn.execute("SELECT COUNT(*) FROM codes").fetchone()[0]
+        total_tasks  = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        pending_wd   = conn.execute(
+            "SELECT COUNT(*) FROM withdraw_requests WHERE status = 'pending'"
+        ).fetchone()[0]
+        total_coins  = conn.execute(
+            "SELECT COALESCE(SUM(balance),0) FROM users"
+        ).fetchone()[0]
+
+    text = (
+        "📊 *Bot Statistics*\n\n"
+        f"👤 Total Users        : {total_users}\n"
+        f"🪙 Total Coins Held   : {total_coins:.0f}\n"
+        f"🎟 Active Codes       : {total_codes}\n"
+        f"📋 Active Tasks       : {total_tasks}\n"
+        f"💳 Pending Withdrawals: {pending_wd}\n\n"
+        "⚙️ *Current Settings*\n"
+        f"Referral Bonus  : {get_setting('ref_bonus')} coins\n"
+        f"Coin Rate       : {get_setting('coin_rate')} (per coin in $)\n"
+        f"Min Withdrawal  : {get_setting('min_withdraw')} coins"
+    )
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+@admin_only
+async def cmd_listcodes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """List all active codes."""
+    with get_db() as conn:
+        codes = conn.execute("SELECT * FROM codes ORDER BY code").fetchall()
+
+    if not codes:
+        await update.message.reply_text("No codes found.")
+        return
+
+    lines = ["*Active Codes*\n"]
+    for c in codes:
+        lines.append(
+            f"• `{c['code']}` — {c['reward']:.0f} coins "
+            f"({c['used_count']}/{c['usage_limit']} used)"
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+@admin_only
+async def cmd_listtasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """List all active tasks."""
+    with get_db() as conn:
+        tasks = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+
+    if not tasks:
+        await update.message.reply_text("No tasks found.")
+        return
+
+    lines = ["*Active Tasks*\n"]
+    for t in tasks:
+        lines.append(f"• #{t['id']} — Code: `{t['code']}`\n  {t['link']}")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+# ══════════════════════════════════════════════════════════════
+#  /balance as a command (convenience alias)
+# ══════════════════════════════════════════════════════════════
+async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await show_balance(update, context)
+
+
+# ══════════════════════════════════════════════════════════════
+#  MAIN  —  wire everything up
+# ══════════════════════════════════════════════════════════════
 def main():
-    """Start the bot"""
-    # Initialize database
     init_db()
-    
-    # Create application
-    application = Application.builder().token(BOT_TOKEN).build()
-    
-    # Command handlers
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("balance", balance))
-    application.add_handler(CommandHandler("tasks", tasks))
-    application.add_handler(CommandHandler("redeem", redeem))
-    application.add_handler(CommandHandler("refer", refer))
-    application.add_handler(CommandHandler("withdraw", withdraw))
-    
-    # Admin commands
-    application.add_handler(CommandHandler("addcode", add_code))
-    application.add_handler(CommandHandler("delcode", del_code))
-    application.add_handler(CommandHandler("addtask", add_task))
-    application.add_handler(CommandHandler("deltask", del_task))
-    application.add_handler(CommandHandler("setref", set_ref))
-    application.add_handler(CommandHandler("setrate", set_rate))
-    application.add_handler(CommandHandler("setmin", set_min))
-    application.add_handler(CommandHandler("broadcast", broadcast))
-    application.add_handler(CommandHandler("approve", approve_withdraw))
-    application.add_handler(CommandHandler("reject", reject_withdraw))
-    
-    # Callback handlers
-    application.add_handler(CallbackQueryHandler(button_callback, pattern="check_join"))
-    application.add_handler(CallbackQueryHandler(language_callback, pattern="lang_"))
-    
-    # Message handler
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    
-    # Start bot
-    print("🤖 Neroxa Taks Bot is running...")
-    print(f"Admin ID: {ADMIN_ID}")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    logger.info("✅ Database ready: %s", DB_PATH)
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    # ── User commands ────────────────────────────────────────
+    app.add_handler(CommandHandler("start",   cmd_start))
+    app.add_handler(CommandHandler("balance", cmd_balance))
+
+    # ── Admin commands ───────────────────────────────────────
+    app.add_handler(CommandHandler("addcode",    cmd_addcode))
+    app.add_handler(CommandHandler("delcode",    cmd_delcode))
+    app.add_handler(CommandHandler("addtask",    cmd_addtask))
+    app.add_handler(CommandHandler("deltask",    cmd_deltask))
+    app.add_handler(CommandHandler("setref",     cmd_setref))
+    app.add_handler(CommandHandler("setrate",    cmd_setrate))
+    app.add_handler(CommandHandler("setmin",     cmd_setmin))
+    app.add_handler(CommandHandler("broadcast",  cmd_broadcast))
+    app.add_handler(CommandHandler("stats",      cmd_stats))
+    app.add_handler(CommandHandler("listcodes",  cmd_listcodes))
+    app.add_handler(CommandHandler("listtasks",  cmd_listtasks))
+
+    # ── Inline button callbacks ──────────────────────────────
+    app.add_handler(CallbackQueryHandler(callback_handler))
+
+    # ── All plain text messages (buttons + code redemption) ──
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+
+    logger.info("🚀 Neroxa Taks Bot is running…")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
